@@ -8,14 +8,32 @@ Built with [ratatui](https://github.com/ratatui-org/ratatui).
 
 ## Demo
 
-https://github.com/attilarepka/sqliters/assets/39063661/45971711-277f-4fbb-8d22-1e77821852ab
+![sqliters demo](vhs/demo.gif)
 
 ## Features
 
-- **Table Navigation**: Easily browse tables and data.
-- **Schema View**: Toggle display of table schemas.
-- **Keyboard Shortcuts**: Quick navigation and actions.
-- **Dynamic Layout**: Adapts to terminal sizes.
+- Table Navigation: Easily browse tables and data.
+- Schema View: Toggle display of table schemas.
+- Keyboard Shortcuts: Quick navigation and actions.
+- Dynamic Layout: Adapts to terminal sizes.
+- Search and Sort: Filter table rows and sort by the selected column.
+- Copy and Export: Copy cells/schema or export tables as CSV/JSON.
+
+## Usage
+
+```shell
+Usage: sqliters [OPTIONS] <INPUT>
+
+Arguments:
+  <INPUT>  Input sqlite file
+
+Options:
+      --export <EXPORT>  Export a table instead of opening the TUI [possible values: csv, json]
+      --table <TABLE>    Table to export
+      --output <OUTPUT>  Output file (must not already exist)
+  -h, --help             Print help
+  -V, --version          Print version
+```
 
 ## Contributing
 

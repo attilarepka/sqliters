@@ -1969,6 +1969,7 @@ name = "sqliters"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
  "crossterm",
  "futures",
