@@ -1,4 +1,9 @@
-use crate::{database::Database, model::Model, ui::UserInterface};
+use crate::{
+    clipboard,
+    database::Database,
+    model::{Model, ViewState},
+    ui::UserInterface,
+};
 use anyhow::Result;
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind},
@@ -9,9 +14,9 @@ use std::io;
 
 #[derive(Debug)]
 pub struct App<D: Database> {
-    ui: UserInterface,
     model: Model<D>,
     exit: bool,
+    filter_input: Option<String>,
 }
 
 impl<D: Database> App<D> {
@@ -20,9 +25,9 @@ impl<D: Database> App<D> {
         model.initialize().await?;
 
         Ok(App {
-            ui: UserInterface::new(),
             model,
             exit: false,
+            filter_input: None,
         })
     }
 
@@ -36,14 +41,24 @@ impl<D: Database> App<D> {
 
         let mut terminal = Self::init_terminal()?;
 
-        while !self.exit {
-            terminal.draw(|frame| self.ui.run(frame, &self.model))?;
-            self.handle_events().await?;
+        let run_result: Result<()> = async {
+            while !self.exit {
+                terminal.draw(|frame| {
+                    UserInterface::run(frame, &mut self.model, self.filter_input.as_deref())
+                })?;
+                self.handle_events().await?;
+            }
+            Ok(())
         }
+        .await;
 
-        Self::reset_terminal()?;
-
-        Ok(())
+        match (run_result, Self::reset_terminal()) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Err(error), Err(reset_error)) => {
+                Err(error.context(format!("terminal restoration also failed: {reset_error}")))
+            }
+        }
     }
 
     async fn handle_events(&mut self) -> Result<()> {
@@ -56,52 +71,141 @@ impl<D: Database> App<D> {
     }
 
     async fn handle_key_event(&mut self, key_event: KeyEvent) -> Result<()> {
+        if self.filter_input.is_some() {
+            return self.handle_filter_input(key_event).await;
+        }
+        if self.model.help_enabled() {
+            if matches!(key_event.code, KeyCode::Esc | KeyCode::Char('?')) {
+                self.model.toggle_help();
+                return Ok(());
+            }
+            self.model.toggle_help();
+        }
+
         match key_event {
             KeyEvent {
-                code: KeyCode::Char('q') | KeyCode::Esc,
+                code: KeyCode::Esc,
                 modifiers: event::KeyModifiers::NONE,
                 ..
             } => self.exit(),
             KeyEvent {
+                code: KeyCode::Char('q'),
+                modifiers: event::KeyModifiers::NONE,
+                ..
+            } => {
+                if self.model.view_state() == ViewState::Table {
+                    self.model.switch_to_main_view().await?;
+                } else {
+                    self.exit();
+                }
+            }
+            KeyEvent {
                 code: KeyCode::Char('j') | KeyCode::Down,
                 modifiers: event::KeyModifiers::NONE,
                 ..
-            } => self.model.next(),
+            } => self.model.next().await?,
             KeyEvent {
                 code: KeyCode::Char('k') | KeyCode::Up,
                 modifiers: event::KeyModifiers::NONE,
                 ..
-            } => self.model.previous(),
+            } => self.model.previous().await?,
             KeyEvent {
                 code: KeyCode::Char('l') | KeyCode::Right,
                 modifiers: event::KeyModifiers::NONE,
                 ..
-            } => self.model.switch_to_table_view().await?,
+            } => match self.model.view_state() {
+                ViewState::Main => self.model.switch_to_table_view().await?,
+                ViewState::Table => self.model.scroll_columns_right(),
+            },
             KeyEvent {
                 code: KeyCode::Char('h') | KeyCode::Left,
                 modifiers: event::KeyModifiers::NONE,
                 ..
-            } => self.model.switch_to_main_view().await?,
+            } if self.model.view_state() == ViewState::Table => self.model.scroll_columns_left(),
             KeyEvent {
                 code: KeyCode::Char('s' | ' '),
                 modifiers: event::KeyModifiers::NONE,
                 ..
             } => self.model.toggle_schema(),
             KeyEvent {
-                code: KeyCode::Char('H') | KeyCode::Left,
-                modifiers: event::KeyModifiers::SHIFT,
+                code: KeyCode::Char('c'),
+                modifiers: event::KeyModifiers::NONE,
+                ..
+            } => self.model.toggle_column(),
+            KeyEvent {
+                code: KeyCode::Char(','),
+                modifiers: event::KeyModifiers::NONE,
                 ..
             } => self.model.previous_column(),
             KeyEvent {
-                code: KeyCode::Char('L') | KeyCode::Right,
-                modifiers: event::KeyModifiers::SHIFT,
+                code: KeyCode::Char('.'),
+                modifiers: event::KeyModifiers::NONE,
                 ..
             } => self.model.next_column(),
             KeyEvent {
-                code: KeyCode::Char('S'),
-                modifiers: event::KeyModifiers::SHIFT,
+                code: KeyCode::Char('y'),
+                modifiers: event::KeyModifiers::NONE,
                 ..
-            } => self.model.toggle_column(),
+            } => {
+                if let Some(value) = self.model.copy_text() {
+                    clipboard::copy(&value)?;
+                }
+            }
+            KeyEvent {
+                code: KeyCode::Char('p'),
+                modifiers: event::KeyModifiers::NONE,
+                ..
+            } => {
+                self.model.toggle_schema();
+                if let Some(schema) = self.model.table_schema() {
+                    clipboard::copy(schema)?;
+                }
+            }
+            KeyEvent {
+                code: KeyCode::Char('/'),
+                modifiers: event::KeyModifiers::NONE,
+                ..
+            } => self.filter_input = Some(String::new()),
+            KeyEvent {
+                code: KeyCode::Char('x'),
+                modifiers: event::KeyModifiers::NONE,
+                ..
+            } if self.model.has_filter() => self.model.clear_filter().await?,
+            KeyEvent {
+                code: KeyCode::Char('o'),
+                modifiers: event::KeyModifiers::NONE,
+                ..
+            } => self.model.sort_by_active_column().await?,
+            KeyEvent {
+                code: KeyCode::Char('?'),
+                ..
+            } => self.model.toggle_help(),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn handle_filter_input(&mut self, key_event: KeyEvent) -> Result<()> {
+        match key_event.code {
+            KeyCode::Esc => self.filter_input = None,
+            KeyCode::Enter => {
+                let filter = self.filter_input.take().unwrap_or_default();
+                self.model.set_filter(filter).await?;
+            }
+            KeyCode::Backspace => {
+                if let Some(input) = &mut self.filter_input {
+                    input.pop();
+                }
+            }
+            KeyCode::Char(character)
+                if !key_event
+                    .modifiers
+                    .intersects(event::KeyModifiers::CONTROL | event::KeyModifiers::ALT) =>
+            {
+                if let Some(input) = &mut self.filter_input {
+                    input.push(character);
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -154,11 +258,37 @@ mod tests {
         }
 
         async fn columns(&self, _table: &str) -> Result<Vec<String>> {
-            Ok(Vec::new())
+            Ok(vec!["id".into()])
         }
 
-        async fn rows(&self, _: &str, _: &str) -> Result<Vec<Vec<serde_json::Value>>> {
-            Ok(Vec::new())
+        async fn row_count(&self, _table: &str, filter: Option<&str>) -> Result<usize> {
+            Ok(if filter.is_some() { 1 } else { 3 })
+        }
+
+        async fn rows(
+            &self,
+            _table: &str,
+            offset: usize,
+            limit: usize,
+            filter: Option<&str>,
+            _order_by: Option<&str>,
+            _descending: bool,
+        ) -> Result<Vec<Vec<serde_json::Value>>> {
+            let row_count = if filter.is_some() { 1 } else { 3 };
+            Ok((offset..(offset + limit).min(row_count))
+                .map(|index| vec![serde_json::Value::from(index.to_string())])
+                .collect())
+        }
+
+        async fn row_index(
+            &self,
+            _table: &str,
+            _row: &[serde_json::Value],
+            _filter: Option<&str>,
+            _order_by: &str,
+            _descending: bool,
+        ) -> Result<Option<usize>> {
+            Ok(None)
         }
     }
 
@@ -187,7 +317,7 @@ mod tests {
             .unwrap();
         assert_eq!(app.model.view_state(), ViewState::Table);
 
-        app.handle_key_event(KeyEvent::new(KeyCode::Char('h'), event::KeyModifiers::NONE))
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('q'), event::KeyModifiers::NONE))
             .await
             .unwrap();
         assert_eq!(app.model.view_state(), ViewState::Main);
@@ -197,28 +327,117 @@ mod tests {
             .unwrap();
         assert!(app.model.is_schema_enabled());
 
-        app.handle_key_event(KeyEvent::new(
-            KeyCode::Char('S'),
-            event::KeyModifiers::SHIFT,
-        ))
-        .await
-        .unwrap();
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('c'), event::KeyModifiers::NONE))
+            .await
+            .unwrap();
         assert!(app.model.is_column_enabled());
 
-        app.handle_key_event(KeyEvent::new(
-            KeyCode::Char('L'),
-            event::KeyModifiers::SHIFT,
-        ))
-        .await
-        .unwrap();
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('.'), event::KeyModifiers::NONE))
+            .await
+            .unwrap();
         assert_eq!(app.model.active_column(), 1);
 
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(','), event::KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(app.model.active_column(), 0);
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Esc, event::KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert!(app.exit);
+    }
+
+    #[tokio::test]
+    async fn filter_prompt_and_help_keys_work() {
+        let mut app = App::new(MockDb::new()).await.unwrap();
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('l'), event::KeyModifiers::NONE))
+            .await
+            .unwrap();
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('/'), event::KeyModifiers::NONE))
+            .await
+            .unwrap();
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('x'), event::KeyModifiers::NONE))
+            .await
+            .unwrap();
+        app.handle_key_event(KeyEvent::new(KeyCode::Enter, event::KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(app.model.selected_table_row_count(), 1);
+        assert!(app.model.has_filter());
+        assert!(app.filter_input.is_none());
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('x'), event::KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(app.model.selected_table_row_count(), 3);
+        assert!(!app.model.has_filter());
+
         app.handle_key_event(KeyEvent::new(
-            KeyCode::Char('H'),
+            KeyCode::Char('?'),
             event::KeyModifiers::SHIFT,
         ))
         .await
         .unwrap();
-        assert_eq!(app.model.active_column(), 0);
+        assert!(app.model.help_enabled());
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('x'), event::KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert!(!app.model.help_enabled());
+    }
+
+    #[tokio::test]
+    async fn main_view_filter_prompt_and_clear_work() {
+        let mut app = App::new(MockDb::new()).await.unwrap();
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('/'), event::KeyModifiers::NONE))
+            .await
+            .unwrap();
+        for character in "test2".chars() {
+            app.handle_key_event(KeyEvent::new(
+                KeyCode::Char(character),
+                event::KeyModifiers::NONE,
+            ))
+            .await
+            .unwrap();
+        }
+        app.handle_key_event(KeyEvent::new(KeyCode::Enter, event::KeyModifiers::NONE))
+            .await
+            .unwrap();
+
+        assert!(app.model.has_filter());
+        assert_eq!(app.model.visible_main_table_indices(), vec![1]);
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('x'), event::KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert!(!app.model.has_filter());
+        assert_eq!(app.model.visible_main_table_indices(), vec![0, 1]);
+    }
+
+    #[tokio::test]
+    async fn help_overlay_does_not_consume_navigation_keys() {
+        let mut app = App::new(MockDb::new()).await.unwrap();
+        app.model.switch_to_table_view().await.unwrap();
+        app.model.toggle_help();
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('q'), event::KeyModifiers::NONE))
+            .await
+            .unwrap();
+
+        assert!(!app.model.help_enabled());
+        assert_eq!(app.model.view_state(), ViewState::Main);
+    }
+
+    #[tokio::test]
+    async fn schema_key_still_works_when_dismissing_help() {
+        let mut app = App::new(MockDb::new()).await.unwrap();
+        app.model.toggle_help();
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('p'), event::KeyModifiers::NONE))
+            .await
+            .unwrap();
+
+        assert!(!app.model.help_enabled());
+        assert!(app.model.is_schema_enabled());
     }
 }
