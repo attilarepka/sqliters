@@ -7,7 +7,10 @@ use serde_json::Value;
 use std::cmp::Ordering;
 use style::{palette::tailwind, Color};
 
-use crate::database::Database;
+use crate::{
+    database::{Database, HealthReport, QueryResult, RowPageRequest},
+    storage::Bookmark,
+};
 
 pub const ITEM_HEIGHT: u16 = 4;
 pub const MAX_TABLE_ITEMS: usize = 100;
@@ -49,8 +52,10 @@ pub struct Table {
     rows: Vec<Vec<Value>>,
     summary: Vec<Value>,
     row_count: usize,
+    total_row_count: usize,
     page_start: usize,
     filter: Option<String>,
+    filter_column: Option<String>,
     sort_column: Option<String>,
     descending: bool,
     schema: String,
@@ -70,8 +75,10 @@ impl Table {
             rows: Vec::new(),
             summary,
             row_count,
+            total_row_count: row_count,
             page_start: 0,
             filter: None,
+            filter_column: None,
             sort_column: None,
             descending: false,
             schema,
@@ -94,6 +101,10 @@ impl Table {
         self.row_count
     }
 
+    pub fn total_row_count(&self) -> usize {
+        self.total_row_count
+    }
+
     pub fn page_start(&self) -> usize {
         self.page_start
     }
@@ -114,6 +125,12 @@ pub enum ViewState {
     Table,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavigationPopup {
+    Bookmarks,
+    RecentDatabases,
+}
+
 #[derive(Debug, Clone)]
 pub struct Model<D: Database> {
     tables: Vec<Table>,
@@ -132,6 +149,17 @@ pub struct Model<D: Database> {
     main_filter: Option<String>,
     main_sort_column: Option<usize>,
     main_sort_descending: bool,
+    query_result: Option<QueryResult>,
+    query_selection: usize,
+    health_report: Option<HealthReport>,
+    health_visible: bool,
+    cell_detail: bool,
+    bookmarks: Vec<Bookmark>,
+    recent_databases: Vec<String>,
+    navigation_popup: Option<NavigationPopup>,
+    navigation_selection: usize,
+    navigation_error: Option<String>,
+    status_message: Option<String>,
     db: D,
 }
 
@@ -157,6 +185,17 @@ impl<D: Database> Model<D> {
             main_filter: None,
             main_sort_column: None,
             main_sort_descending: false,
+            query_result: None,
+            query_selection: 0,
+            health_report: None,
+            health_visible: false,
+            cell_detail: false,
+            bookmarks: Vec::new(),
+            recent_databases: Vec::new(),
+            navigation_popup: None,
+            navigation_selection: 0,
+            navigation_error: None,
+            status_message: None,
             db,
         }
     }
@@ -286,6 +325,164 @@ impl<D: Database> Model<D> {
         row.get(self.active_column).map(value_to_string)
     }
 
+    pub fn selected_row(&self) -> Option<&[Value]> {
+        match self.view_state {
+            ViewState::Main => {
+                let table_id = *self
+                    .visible_main_table_indices()
+                    .get(self.state.selected()?)?;
+                self.tables.get(table_id).map(Table::summary)
+            }
+            ViewState::Table => self
+                .state
+                .selected()?
+                .checked_sub(self.page_start())
+                .and_then(|index| self.get_table_rows().get(index))
+                .map(Vec::as_slice),
+        }
+    }
+
+    pub fn selected_table_name(&self) -> Option<&str> {
+        self.current_table_id()
+            .and_then(|table_id| self.tables.get(table_id))
+            .map(Table::name)
+    }
+
+    pub fn selected_table_columns(&self) -> &[String] {
+        self.tables
+            .get(self.current_table_id().unwrap_or(self.selected_table_id))
+            .map_or(&[], |table| table.columns.as_slice())
+    }
+
+    pub fn filter_column(&self) -> Option<&str> {
+        self.tables
+            .get(self.selected_table_id)
+            .and_then(|table| table.filter_column.as_deref())
+    }
+
+    pub fn query_result(&self) -> Option<&QueryResult> {
+        self.query_result.as_ref()
+    }
+
+    pub fn query_selection(&self) -> usize {
+        self.query_selection
+    }
+
+    pub fn query_copy_text(&self) -> Option<String> {
+        let result = self.query_result.as_ref()?;
+        result.rows.get(self.query_selection).map(|row| {
+            row.iter()
+                .map(value_to_string)
+                .collect::<Vec<_>>()
+                .join("\t")
+        })
+    }
+
+    pub async fn execute_query(&mut self, query: &str) -> Result<()> {
+        self.query_result = Some(self.db.query_readonly(query).await?);
+        self.query_selection = 0;
+        Ok(())
+    }
+
+    pub fn close_query_result(&mut self) {
+        self.query_result = None;
+    }
+
+    pub fn move_query_selection(&mut self, forward: bool) {
+        let Some(row_count) = self.query_result.as_ref().map(|result| result.rows.len()) else {
+            return;
+        };
+        if row_count == 0 {
+            self.query_selection = 0;
+        } else if forward {
+            self.query_selection = (self.query_selection + 1).min(row_count - 1);
+        } else {
+            self.query_selection = self.query_selection.saturating_sub(1);
+        }
+    }
+
+    pub async fn refresh_health_report(&mut self) -> Result<()> {
+        self.health_report = Some(self.db.health_report().await?);
+        self.health_visible = true;
+        Ok(())
+    }
+
+    pub fn health_report(&self) -> Option<&HealthReport> {
+        self.health_report.as_ref()
+    }
+
+    pub fn health_visible(&self) -> bool {
+        self.health_visible
+    }
+
+    pub fn close_health_report(&mut self) {
+        self.health_visible = false;
+    }
+
+    pub fn toggle_cell_detail(&mut self) {
+        self.cell_detail = !self.cell_detail;
+    }
+
+    pub fn cell_detail_enabled(&self) -> bool {
+        self.cell_detail
+    }
+
+    pub async fn follow_foreign_key(&mut self) -> Result<bool> {
+        if self.view_state != ViewState::Table {
+            return Ok(false);
+        }
+        let Some(row) = self.selected_row().map(<[Value]>::to_vec) else {
+            return Ok(false);
+        };
+        let Some(target) = self
+            .db
+            .foreign_key_target(
+                self.tables[self.selected_table_id].name(),
+                &row,
+                self.active_column,
+            )
+            .await?
+        else {
+            return Ok(false);
+        };
+        let Some(target_table_id) = self
+            .tables
+            .iter()
+            .position(|table| table.name() == target.table)
+        else {
+            return Ok(false);
+        };
+        let row_count = self.db.row_count(&target.table, None).await?;
+        let target_index = self
+            .db
+            .row_index(&target.table, &target.row, None, &target.order_by, false)
+            .await?
+            .unwrap_or(0)
+            .min(row_count.saturating_sub(1));
+        let active_column = self.tables[target_table_id]
+            .columns
+            .iter()
+            .position(|column| column == &target.order_by)
+            .unwrap_or(0);
+        let table = &mut self.tables[target_table_id];
+        table.filter = None;
+        table.filter_column = None;
+        table.sort_column = Some(target.order_by);
+        table.descending = false;
+        table.row_count = row_count;
+        table.set_page(0, Vec::new());
+        self.selected_table_id = target_table_id;
+        self.view_state = ViewState::Table;
+        self.active_column = active_column;
+        self.horizontal_offset = 0;
+        self.state = TableState::default().with_selected((row_count > 0).then_some(target_index));
+        self.scroll_state = self.scroll_state_for_table();
+        if row_count > 0 {
+            self.load_page_for(target_index).await?;
+        }
+        Ok(true)
+    }
+
     pub fn visible_main_table_indices(&self) -> Vec<usize> {
         let Some(filter) = self.main_filter.as_deref() else {
             return (0..self.tables.len()).collect();
@@ -329,9 +526,12 @@ impl<D: Database> Model<D> {
     }
 
     pub fn selected_table_row_count(&self) -> usize {
-        self.tables
-            .get(self.selected_table_id)
-            .map_or(0, Table::row_count)
+        self.current_table_id()
+            .and_then(|table_id| self.tables.get(table_id))
+            .map_or(0, |table| match self.view_state {
+                ViewState::Main => table.total_row_count(),
+                ViewState::Table => table.row_count(),
+            })
     }
 
     pub fn page_start(&self) -> usize {
@@ -364,6 +564,216 @@ impl<D: Database> Model<D> {
 
     pub fn colors(&self) -> &TableColors {
         &self.colors
+    }
+
+    pub fn database_path(&self) -> Option<&str> {
+        self.db.database_path()
+    }
+
+    pub fn status_message(&self) -> Option<&str> {
+        self.status_message.as_deref()
+    }
+
+    pub fn set_status_message(&mut self, message: Option<String>) {
+        self.status_message = message;
+    }
+
+    pub fn set_navigation_data(&mut self, recent_databases: Vec<String>, bookmarks: Vec<Bookmark>) {
+        self.recent_databases = recent_databases;
+        self.bookmarks = bookmarks;
+    }
+
+    pub fn set_recent_databases(&mut self, recent_databases: Vec<String>) {
+        self.recent_databases = recent_databases;
+    }
+
+    pub fn bookmarks(&self) -> &[Bookmark] {
+        &self.bookmarks
+    }
+
+    pub fn toggle_bookmark(&mut self) -> bool {
+        let Some(database) = self.database_path().map(str::to_owned) else {
+            return false;
+        };
+        let Some(table) = self.selected_table_name().map(str::to_owned) else {
+            return false;
+        };
+        let row = (self.view_state == ViewState::Table)
+            .then(|| self.selected_row().map(<[Value]>::to_vec))
+            .flatten();
+        let bookmark = Bookmark {
+            database,
+            table,
+            row,
+        };
+        if let Some(index) = self.bookmarks.iter().position(|saved| saved == &bookmark) {
+            self.bookmarks.remove(index);
+        } else {
+            self.bookmarks.push(bookmark);
+        }
+        true
+    }
+
+    pub fn is_current_bookmarked(&self) -> bool {
+        let (Some(database), Some(table)) = (self.database_path(), self.selected_table_name())
+        else {
+            return false;
+        };
+        let row = (self.view_state == ViewState::Table)
+            .then(|| self.selected_row())
+            .flatten();
+        self.bookmarks.iter().any(|bookmark| {
+            bookmark.database == database
+                && bookmark.table == table
+                && bookmark.row.as_deref() == row
+        })
+    }
+
+    pub fn open_navigation_popup(&mut self, popup: NavigationPopup) {
+        self.navigation_popup = Some(popup);
+        self.navigation_selection = 0;
+        self.navigation_error = None;
+    }
+
+    pub fn close_navigation_popup(&mut self) {
+        self.navigation_popup = None;
+        self.navigation_error = None;
+    }
+
+    pub fn navigation_popup(&self) -> Option<NavigationPopup> {
+        self.navigation_popup
+    }
+
+    pub fn navigation_error(&self) -> Option<&str> {
+        self.navigation_error.as_deref()
+    }
+
+    pub fn set_navigation_error(&mut self, error: String) {
+        self.navigation_error = Some(error);
+    }
+
+    pub fn navigation_selection(&self) -> usize {
+        self.navigation_selection
+    }
+
+    pub fn navigation_items(&self) -> Vec<String> {
+        match self.navigation_popup {
+            Some(NavigationPopup::Bookmarks) => self
+                .bookmarks
+                .iter()
+                .filter(|bookmark| self.database_path() == Some(bookmark.database.as_str()))
+                .map(|bookmark| {
+                    if bookmark.row.is_some() {
+                        format!("{} · saved row", bookmark.table)
+                    } else {
+                        format!("{} · table", bookmark.table)
+                    }
+                })
+                .collect(),
+            Some(NavigationPopup::RecentDatabases) => self.recent_databases.clone(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn move_navigation_selection(&mut self, forward: bool) {
+        let count = self.navigation_items().len();
+        if count == 0 {
+            self.navigation_selection = 0;
+        } else if forward {
+            self.navigation_selection = (self.navigation_selection + 1).min(count - 1);
+        } else {
+            self.navigation_selection = self.navigation_selection.saturating_sub(1);
+        }
+    }
+
+    pub async fn activate_navigation_selection(&mut self) -> Result<Option<String>> {
+        let Some(popup) = self.navigation_popup else {
+            return Ok(None);
+        };
+        match popup {
+            NavigationPopup::Bookmarks => {
+                let Some(bookmark) = self
+                    .bookmarks
+                    .iter()
+                    .filter(|bookmark| self.database_path() == Some(bookmark.database.as_str()))
+                    .nth(self.navigation_selection)
+                    .cloned()
+                else {
+                    return Ok(None);
+                };
+                self.open_bookmark(bookmark).await?;
+                self.close_navigation_popup();
+                Ok(None)
+            }
+            NavigationPopup::RecentDatabases => {
+                let Some(path) = self
+                    .recent_databases
+                    .get(self.navigation_selection)
+                    .cloned()
+                else {
+                    return Ok(None);
+                };
+                self.switch_database(&path).await?;
+                Ok(Some(path))
+            }
+        }
+    }
+
+    pub async fn switch_database(&mut self, path: &str) -> Result<()> {
+        let db = self.db.reopen_database(path).await?;
+        let mut next_model = Self::new(db);
+        next_model.initialize().await?;
+        next_model.bookmarks.clone_from(&self.bookmarks);
+        next_model
+            .recent_databases
+            .clone_from(&self.recent_databases);
+        *self = next_model;
+        Ok(())
+    }
+
+    async fn open_bookmark(&mut self, bookmark: Bookmark) -> Result<()> {
+        let table_id = self
+            .tables
+            .iter()
+            .position(|table| table.name() == bookmark.table)
+            .ok_or_else(|| {
+                anyhow::anyhow!("bookmarked table {} no longer exists", bookmark.table)
+            })?;
+        self.selected_table_id = table_id;
+        self.view_state = ViewState::Table;
+        self.active_column = 0;
+        self.horizontal_offset = 0;
+        let (row_count, sort_column, selected_index) = if let Some(row) = bookmark.row {
+            let sort_column = self.tables[table_id]
+                .columns
+                .first()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("bookmarked table has no columns"))?;
+            let row_count = self.db.row_count(&bookmark.table, None).await?;
+            let selected_index = self
+                .db
+                .row_index(&bookmark.table, &row, None, &sort_column, false)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("bookmarked row no longer exists"))?;
+            (row_count, Some(sort_column), selected_index)
+        } else {
+            (self.db.row_count(&bookmark.table, None).await?, None, 0)
+        };
+        let table = &mut self.tables[table_id];
+        table.filter = None;
+        table.filter_column = None;
+        table.sort_column = sort_column;
+        table.descending = false;
+        table.row_count = row_count;
+        table.set_page(0, Vec::new());
+        let selected_index =
+            (row_count > 0).then_some(selected_index.min(row_count.saturating_sub(1)));
+        self.state = TableState::default().with_selected(selected_index);
+        self.scroll_state = self.scroll_state_for_table();
+        if let Some(selected_index) = selected_index {
+            self.load_page_for(selected_index).await?;
+        }
+        Ok(())
     }
 
     pub fn state(&self) -> &TableState {
@@ -484,9 +894,37 @@ impl<D: Database> Model<D> {
         }
         let filter = (!filter.is_empty()).then_some(filter);
         let table_name = self.tables[self.selected_table_id].name().to_owned();
-        let row_count = self.db.row_count(&table_name, filter.as_deref()).await?;
+        let row_count = self
+            .db
+            .row_count_in_column(&table_name, filter.as_deref(), None)
+            .await?;
         let table = &mut self.tables[self.selected_table_id];
         table.filter = filter;
+        table.filter_column = None;
+        table.row_count = row_count;
+        table.set_page(0, Vec::new());
+        self.state = TableState::default().with_selected((row_count > 0).then_some(0));
+        self.scroll_state = self.scroll_state_for_table();
+        if row_count > 0 {
+            self.load_page_for(0).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn set_column_filter(&mut self, filter: String) -> Result<()> {
+        if self.view_state != ViewState::Table {
+            return self.set_filter(filter).await;
+        }
+        let filter = (!filter.is_empty()).then_some(filter);
+        let table_name = self.tables[self.selected_table_id].name().to_owned();
+        let column = self.get_table_columns().get(self.active_column).cloned();
+        let row_count = self
+            .db
+            .row_count_in_column(&table_name, filter.as_deref(), column.as_deref())
+            .await?;
+        let table = &mut self.tables[self.selected_table_id];
+        table.filter = filter;
+        table.filter_column = column.filter(|_| table.filter.is_some());
         table.row_count = row_count;
         table.set_page(0, Vec::new());
         self.state = TableState::default().with_selected((row_count > 0).then_some(0));
@@ -514,7 +952,7 @@ impl<D: Database> Model<D> {
             .get_table_rows()
             .get(selected_index.saturating_sub(self.page_start()))
             .cloned();
-        let (table_name, filter, sort_column, descending, row_count) = {
+        let (table_name, filter, filter_column, sort_column, descending, row_count) = {
             let table = &mut self.tables[self.selected_table_id];
             let Some(column) = table.columns.get(self.active_column).cloned() else {
                 return Ok(());
@@ -529,6 +967,7 @@ impl<D: Database> Model<D> {
             (
                 table.name().to_owned(),
                 table.filter.clone(),
+                table.filter_column.clone(),
                 column,
                 table.descending,
                 table.row_count,
@@ -536,10 +975,11 @@ impl<D: Database> Model<D> {
         };
         let selected_index = if let Some(row) = selected_row {
             self.db
-                .row_index(
+                .row_index_in_column(
                     &table_name,
                     &row,
                     filter.as_deref(),
+                    filter_column.as_deref(),
                     &sort_column,
                     descending,
                 )
@@ -611,23 +1051,28 @@ impl<D: Database> Model<D> {
             format!("{quit_keys} | (↑) move up | (↓) move down | (c) highlight column");
         match self.view_state {
             ViewState::Main => {
-                result.push_str(" | (Space) toggle schema (→) table view | (/) filter | (o) sort");
+                result.push_str(
+                    " | (Enter/→) open table | (Space) schema | (/) filter | (o) sort | (:) SQL | (i) health | (m) bookmark | (b) saved | (r) recent",
+                );
                 if self.has_filter() {
                     result.push_str(" | (x) clear filter");
                 }
             }
             ViewState::Table => {
-                result.push_str(" | (q) back | (/) filter | (o) sort | (←/→) columns");
+                result.push_str(
+                    " | (q) back | (/) filter | (f) column filter | (o) sort | (←/→) columns | (m) bookmark row | (b) saved | (r) recent",
+                );
                 if self.has_filter() {
                     result.push_str(" | (x) clear filter");
                 }
+                result.push_str(" | (Enter) cell detail | (g) follow FK");
             }
         }
 
         if self.is_column_enabled() {
             result.push_str(" | (,) previous column | (.) next column");
         }
-        result.push_str(" | (y) copy cell | (p) view/copy schema | (?) help");
+        result.push_str(" | (y) copy | (p) schema | (?) help");
 
         wrap_info_text(&result, width.saturating_sub(4).max(1) as usize)
     }
@@ -636,6 +1081,16 @@ impl<D: Database> Model<D> {
         match self.view_state {
             ViewState::Main => self.visible_main_table_indices().len(),
             ViewState::Table => self.selected_table_row_count(),
+        }
+    }
+
+    fn current_table_id(&self) -> Option<usize> {
+        match self.view_state {
+            ViewState::Main => self
+                .visible_main_table_indices()
+                .get(self.state.selected()?)
+                .copied(),
+            ViewState::Table => Some(self.selected_table_id),
         }
     }
 
@@ -653,18 +1108,20 @@ impl<D: Database> Model<D> {
         }
         let name = table.name().to_owned();
         let filter = table.filter.clone();
+        let filter_column = table.filter_column.clone();
         let sort_column = table.sort_column.clone();
         let descending = table.descending;
         let rows = self
             .db
-            .rows(
-                &name,
-                page_start,
-                PAGE_SIZE,
-                filter.as_deref(),
-                sort_column.as_deref(),
+            .rows_in_column(RowPageRequest {
+                table: &name,
+                offset: page_start,
+                limit: PAGE_SIZE,
+                filter: filter.as_deref(),
+                filter_column: filter_column.as_deref(),
+                order_by: sort_column.as_deref(),
                 descending,
-            )
+            })
             .await?;
         if let Some(table) = self.tables.get_mut(self.selected_table_id) {
             table.set_page(page_start, rows);
@@ -793,6 +1250,18 @@ mod tests {
             Ok(if filter.is_some() { 1 } else { self.row_count })
         }
 
+        async fn row_count_in_column(
+            &self,
+            table: &str,
+            filter: Option<&str>,
+            column: Option<&str>,
+        ) -> Result<usize> {
+            if column.is_some_and(|column| column != "id") {
+                anyhow::bail!("unknown filter column");
+            }
+            self.row_count(table, filter).await
+        }
+
         async fn rows(
             &self,
             _table: &str,
@@ -841,6 +1310,78 @@ mod tests {
                 id.saturating_sub(1)
             };
             Ok((position < row_count).then_some(position))
+        }
+
+        async fn rows_in_column(
+            &self,
+            request: RowPageRequest<'_>,
+        ) -> Result<Vec<Vec<serde_json::Value>>> {
+            if request.filter_column.is_some_and(|column| column != "id") {
+                anyhow::bail!("unknown filter column");
+            }
+            self.rows(
+                request.table,
+                request.offset,
+                request.limit,
+                request.filter,
+                request.order_by,
+                request.descending,
+            )
+            .await
+        }
+
+        async fn row_index_in_column(
+            &self,
+            table: &str,
+            row: &[serde_json::Value],
+            filter: Option<&str>,
+            filter_column: Option<&str>,
+            order_by: &str,
+            descending: bool,
+        ) -> Result<Option<usize>> {
+            if filter_column.is_some_and(|column| column != "id") {
+                anyhow::bail!("unknown filter column");
+            }
+            self.row_index(table, row, filter, order_by, descending)
+                .await
+        }
+
+        async fn query_readonly(&self, _query: &str) -> Result<QueryResult> {
+            Ok(QueryResult {
+                columns: vec!["id".into()],
+                rows: vec![vec![serde_json::json!(1)], vec![serde_json::json!(2)]],
+                truncated: false,
+            })
+        }
+
+        async fn health_report(&self) -> Result<HealthReport> {
+            Ok(HealthReport {
+                table_count: 2,
+                index_count: 0,
+                integrity_messages: vec!["ok".into()],
+                foreign_key_violations: Vec::new(),
+            })
+        }
+
+        async fn foreign_key_target(
+            &self,
+            table: &str,
+            _row: &[serde_json::Value],
+            active_column: usize,
+        ) -> Result<Option<crate::database::ForeignKeyTarget>> {
+            Ok(
+                (table == "test" && active_column == 0).then(|| {
+                    crate::database::ForeignKeyTarget {
+                        table: "test2".into(),
+                        order_by: "id".into(),
+                        row: vec![serde_json::json!(2)],
+                    }
+                }),
+            )
+        }
+
+        fn database_path(&self) -> Option<&str> {
+            Some("/tmp/mock.sqlite")
         }
     }
 
@@ -956,6 +1497,7 @@ mod tests {
 
         model.set_filter("match".into()).await.unwrap();
         assert_eq!(model.selected_table_row_count(), 1);
+        assert_eq!(model.tables()[0].total_row_count(), 3);
         assert_eq!(model.state().selected(), Some(0));
         assert_eq!(model.get_table_rows().len(), 1);
         assert!(model.get_info_text(200).contains("(x) clear filter"));
@@ -964,6 +1506,82 @@ mod tests {
         assert_eq!(model.selected_table_row_count(), 3);
         assert_eq!(model.state().selected(), Some(0));
         assert!(!model.has_filter());
+    }
+
+    #[tokio::test]
+    async fn column_filter_targets_the_active_column() {
+        let mut model = Model::new(MockDb::new());
+        model.initialize().await.unwrap();
+        model.switch_to_table_view().await.unwrap();
+        model.set_column_filter("match".into()).await.unwrap();
+
+        assert_eq!(model.filter_column(), Some("id"));
+        assert_eq!(model.selected_table_row_count(), 1);
+        assert_eq!(model.get_table_rows(), &[vec![serde_json::json!(1)]]);
+    }
+
+    #[tokio::test]
+    async fn foreign_key_navigation_opens_the_referenced_row() {
+        let mut model = Model::new(MockDb::new());
+        model.initialize().await.unwrap();
+        model.switch_to_table_view().await.unwrap();
+
+        assert!(model.follow_foreign_key().await.unwrap());
+        assert_eq!(model.view_state(), ViewState::Table);
+        assert_eq!(model.selected_table_name(), Some("test2"));
+        assert_eq!(model.selected_cell().as_deref(), Some("2"));
+    }
+
+    #[tokio::test]
+    async fn query_health_and_cell_inspection_state_are_available() {
+        let mut model = Model::new(MockDb::new());
+        model.initialize().await.unwrap();
+
+        model.execute_query("SELECT id").await.unwrap();
+        assert_eq!(model.query_result().unwrap().rows.len(), 2);
+        model.move_query_selection(true);
+        assert_eq!(model.query_copy_text().as_deref(), Some("2"));
+        model.close_query_result();
+        assert!(model.query_result().is_none());
+
+        model.refresh_health_report().await.unwrap();
+        assert!(model.health_visible());
+        assert_eq!(
+            model.health_report().unwrap().integrity_messages,
+            vec!["ok"]
+        );
+        model.close_health_report();
+
+        model.switch_to_table_view().await.unwrap();
+        model.toggle_cell_detail();
+        assert!(model.cell_detail_enabled());
+    }
+
+    #[tokio::test]
+    async fn bookmarks_can_reopen_saved_tables_and_rows() {
+        let mut model = Model::new(MockDb::new());
+        model.initialize().await.unwrap();
+
+        assert!(model.toggle_bookmark());
+        assert!(model.is_current_bookmarked());
+        model.open_navigation_popup(NavigationPopup::Bookmarks);
+        assert_eq!(model.navigation_items(), vec!["test · table"]);
+        model.activate_navigation_selection().await.unwrap();
+        assert_eq!(model.view_state(), ViewState::Table);
+        assert_eq!(model.selected_table_name(), Some("test"));
+
+        assert!(model.toggle_bookmark());
+        assert!(model.is_current_bookmarked());
+        model.switch_to_main_view().await.unwrap();
+        model.open_navigation_popup(NavigationPopup::Bookmarks);
+        assert_eq!(
+            model.navigation_items(),
+            vec!["test · table", "test · saved row"]
+        );
+        model.move_navigation_selection(true);
+        model.activate_navigation_selection().await.unwrap();
+        assert_eq!(model.view_state(), ViewState::Table);
+        assert_eq!(model.selected_cell().as_deref(), Some("3"));
     }
 
     #[tokio::test]
@@ -1037,8 +1655,8 @@ mod tests {
 
         assert!(footer.lines().count() > 1);
         assert!(footer.contains("(o) sort"));
-        assert!(footer.contains("(y) copy cell"));
-        assert!(footer.contains("(p) view/copy schema"));
+        assert!(footer.contains("(y) copy"));
+        assert!(footer.contains("(p) schema"));
         assert!(footer.contains("(?) help"));
         assert!(footer.lines().all(|line| line.chars().count() <= 56));
     }
@@ -1155,10 +1773,10 @@ mod tests {
         let db = MockDb::new();
         let mut model = Model::new(db);
         assert!(model.initialize().await.is_ok());
-        assert_eq!(
-            model.get_info_text(200),
-            "(q/Esc) quit | (↑) move up | (↓) move down | (c) highlight column | (Space) toggle schema (→) table view | (/) filter | (o) sort | (y) copy cell | (p) view/copy schema | (?) help"
-        );
+        let footer = model.get_info_text(200);
+        assert!(footer.contains("(Space) schema"));
+        assert!(footer.contains("(:) SQL"));
+        assert!(footer.contains("(i) health"));
     }
     #[tokio::test]
     async fn info_text_with_column_main_view() {
@@ -1166,10 +1784,9 @@ mod tests {
         let mut model = Model::new(db);
         assert!(model.initialize().await.is_ok());
         model.toggle_column();
-        assert_eq!(
-            model.get_info_text(250),
-            "(q/Esc) quit | (↑) move up | (↓) move down | (c) highlight column | (Space) toggle schema (→) table view | (/) filter | (o) sort | (,) previous column | (.) next column | (y) copy cell | (p) view/copy schema | (?) help"
-        );
+        let footer = model.get_info_text(250);
+        assert!(footer.contains("(,) previous column"));
+        assert!(footer.contains("(:) SQL"));
     }
 
     #[tokio::test]
@@ -1178,10 +1795,10 @@ mod tests {
         let mut model = Model::new(db);
         assert!(model.initialize().await.is_ok());
         model.switch_to_table_view().await.unwrap();
-        assert_eq!(
-            model.get_info_text(200),
-            "(Esc) quit | (↑) move up | (↓) move down | (c) highlight column | (q) back | (/) filter | (o) sort | (←/→) columns | (y) copy cell | (p) view/copy schema | (?) help"
-        );
+        let footer = model.get_info_text(200);
+        assert!(footer.contains("(f) column filter"));
+        assert!(footer.contains("(g) follow FK"));
+        assert!(footer.contains("(Enter) cell detail"));
     }
 
     #[tokio::test]
@@ -1191,9 +1808,9 @@ mod tests {
         assert!(model.initialize().await.is_ok());
         model.switch_to_table_view().await.unwrap();
         model.toggle_column();
-        assert_eq!(
-            model.get_info_text(300),
-            "(Esc) quit | (↑) move up | (↓) move down | (c) highlight column | (q) back | (/) filter | (o) sort | (←/→) columns | (,) previous column | (.) next column | (y) copy cell | (p) view/copy schema | (?) help"
-        );
+        let footer = model.get_info_text(300);
+        assert!(footer.contains("(,) previous column"));
+        assert!(footer.contains("(.) next column"));
+        assert!(footer.contains("(f) column filter"));
     }
 }

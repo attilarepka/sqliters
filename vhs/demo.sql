@@ -152,8 +152,8 @@ INSERT INTO instruments VALUES
 
 CREATE TABLE invoice_items (
     item_id INTEGER PRIMARY KEY,
-    invoice_id INTEGER,
-    album_id INTEGER,
+    invoice_id INTEGER REFERENCES invoices(invoice_id),
+    album_id INTEGER REFERENCES albums(album_id),
     quantity INTEGER,
     unit_price REAL,
     discount REAL
@@ -167,7 +167,7 @@ INSERT INTO invoice_items VALUES
 
 CREATE TABLE invoices (
     invoice_id INTEGER PRIMARY KEY,
-    customer_id INTEGER,
+    customer_id INTEGER REFERENCES customers(customer_id),
     invoice_date TEXT,
     billing_city TEXT,
     total REAL,
@@ -219,7 +219,7 @@ INSERT INTO studios VALUES
 
 CREATE TABLE tracks (
     track_id INTEGER PRIMARY KEY,
-    album_id INTEGER,
+    album_id INTEGER REFERENCES albums(album_id),
     title TEXT NOT NULL,
     duration_seconds INTEGER,
     track_number INTEGER,
@@ -281,7 +281,7 @@ INSERT INTO listening_sessions VALUES
 
 CREATE TABLE reviews (
     review_id INTEGER PRIMARY KEY,
-    album_id INTEGER,
+    album_id INTEGER REFERENCES albums(album_id),
     reviewer TEXT,
     score INTEGER,
     review_text TEXT,

@@ -1,7 +1,8 @@
 use crate::{
     clipboard,
     database::Database,
-    model::{Model, ViewState},
+    model::{Model, NavigationPopup, ViewState},
+    storage,
     ui::UserInterface,
 };
 use anyhow::Result;
@@ -17,17 +18,29 @@ pub struct App<D: Database> {
     model: Model<D>,
     exit: bool,
     filter_input: Option<String>,
+    filter_column_input: bool,
+    query_input: Option<String>,
+    query_error: Option<String>,
 }
 
 impl<D: Database> App<D> {
     pub async fn new(db: D) -> Result<Self> {
+        let current_path = db.database_path().map(str::to_owned);
         let mut model = Model::new(db);
         model.initialize().await?;
+        if let Some(path) = current_path {
+            let recent = storage::record_recent_database(&path)?;
+            let bookmarks = storage::load_bookmarks()?;
+            model.set_navigation_data(recent, bookmarks);
+        }
 
         Ok(App {
             model,
             exit: false,
             filter_input: None,
+            filter_column_input: false,
+            query_input: None,
+            query_error: None,
         })
     }
 
@@ -44,7 +57,14 @@ impl<D: Database> App<D> {
         let run_result: Result<()> = async {
             while !self.exit {
                 terminal.draw(|frame| {
-                    UserInterface::run(frame, &mut self.model, self.filter_input.as_deref())
+                    UserInterface::run(
+                        frame,
+                        &mut self.model,
+                        self.filter_input.as_deref(),
+                        self.filter_column_input,
+                        self.query_input.as_deref(),
+                        self.query_error.as_deref(),
+                    )
                 })?;
                 self.handle_events().await?;
             }
@@ -71,9 +91,35 @@ impl<D: Database> App<D> {
     }
 
     async fn handle_key_event(&mut self, key_event: KeyEvent) -> Result<()> {
+        if self.model.navigation_popup().is_some() {
+            return self.handle_navigation_popup(key_event).await;
+        }
+        if self.query_input.is_some() {
+            return self.handle_query_input(key_event).await;
+        }
         if self.filter_input.is_some() {
             return self.handle_filter_input(key_event).await;
         }
+        if self.model.query_result().is_some() {
+            return self.handle_query_result_input(key_event);
+        }
+        if self.model.health_visible() {
+            if matches!(key_event.code, KeyCode::Esc | KeyCode::Char('i')) {
+                self.model.close_health_report();
+                return Ok(());
+            }
+            self.model.close_health_report();
+        }
+        if self.model.cell_detail_enabled() {
+            if matches!(key_event.code, KeyCode::Esc | KeyCode::Enter) {
+                self.model.toggle_cell_detail();
+                return Ok(());
+            }
+            if !matches!(key_event.code, KeyCode::Char('y')) {
+                self.model.toggle_cell_detail();
+            }
+        }
+        self.model.set_status_message(None);
         if self.model.help_enabled() {
             if matches!(key_event.code, KeyCode::Esc | KeyCode::Char('?')) {
                 self.model.toggle_help();
@@ -116,6 +162,14 @@ impl<D: Database> App<D> {
             } => match self.model.view_state() {
                 ViewState::Main => self.model.switch_to_table_view().await?,
                 ViewState::Table => self.model.scroll_columns_right(),
+            },
+            KeyEvent {
+                code: KeyCode::Enter,
+                modifiers: event::KeyModifiers::NONE,
+                ..
+            } => match self.model.view_state() {
+                ViewState::Main => self.model.switch_to_table_view().await?,
+                ViewState::Table => self.model.toggle_cell_detail(),
             },
             KeyEvent {
                 code: KeyCode::Char('h') | KeyCode::Left,
@@ -167,6 +221,14 @@ impl<D: Database> App<D> {
                 ..
             } => self.filter_input = Some(String::new()),
             KeyEvent {
+                code: KeyCode::Char('f'),
+                modifiers: event::KeyModifiers::NONE,
+                ..
+            } if self.model.view_state() == ViewState::Table => {
+                self.filter_input = Some(String::new());
+                self.filter_column_input = true;
+            }
+            KeyEvent {
                 code: KeyCode::Char('x'),
                 modifiers: event::KeyModifiers::NONE,
                 ..
@@ -176,6 +238,57 @@ impl<D: Database> App<D> {
                 modifiers: event::KeyModifiers::NONE,
                 ..
             } => self.model.sort_by_active_column().await?,
+            KeyEvent {
+                code: KeyCode::Char('g'),
+                modifiers: event::KeyModifiers::NONE,
+                ..
+            } => {
+                if !self.model.follow_foreign_key().await? {
+                    self.model
+                        .set_status_message(Some(String::from("No FK on active column")));
+                }
+            }
+            KeyEvent {
+                code: KeyCode::Char(':'),
+                modifiers: event::KeyModifiers::NONE,
+                ..
+            } => {
+                self.query_error = None;
+                self.model.close_query_result();
+                self.query_input = Some(String::new());
+            }
+            KeyEvent {
+                code: KeyCode::Char('i'),
+                modifiers: event::KeyModifiers::NONE,
+                ..
+            } => self.model.refresh_health_report().await?,
+            KeyEvent {
+                code: KeyCode::Char('m'),
+                modifiers: event::KeyModifiers::NONE,
+                ..
+            } => {
+                let was_bookmarked = self.model.is_current_bookmarked();
+                if self.model.toggle_bookmark() {
+                    storage::save_bookmarks(self.model.bookmarks())?;
+                    self.model.set_status_message(Some(if was_bookmarked {
+                        String::from("Bookmark removed")
+                    } else {
+                        String::from("Bookmark saved")
+                    }));
+                }
+            }
+            KeyEvent {
+                code: KeyCode::Char('b'),
+                modifiers: event::KeyModifiers::NONE,
+                ..
+            } => self.model.open_navigation_popup(NavigationPopup::Bookmarks),
+            KeyEvent {
+                code: KeyCode::Char('r'),
+                modifiers: event::KeyModifiers::NONE,
+                ..
+            } => self
+                .model
+                .open_navigation_popup(NavigationPopup::RecentDatabases),
             KeyEvent {
                 code: KeyCode::Char('?'),
                 ..
@@ -187,10 +300,18 @@ impl<D: Database> App<D> {
 
     async fn handle_filter_input(&mut self, key_event: KeyEvent) -> Result<()> {
         match key_event.code {
-            KeyCode::Esc => self.filter_input = None,
+            KeyCode::Esc => {
+                self.filter_input = None;
+                self.filter_column_input = false;
+            }
             KeyCode::Enter => {
                 let filter = self.filter_input.take().unwrap_or_default();
-                self.model.set_filter(filter).await?;
+                if self.filter_column_input {
+                    self.model.set_column_filter(filter).await?;
+                } else {
+                    self.model.set_filter(filter).await?;
+                }
+                self.filter_column_input = false;
             }
             KeyCode::Backspace => {
                 if let Some(input) = &mut self.filter_input {
@@ -204,6 +325,101 @@ impl<D: Database> App<D> {
             {
                 if let Some(input) = &mut self.filter_input {
                     input.push(character);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn handle_query_input(&mut self, key_event: KeyEvent) -> Result<()> {
+        match key_event.code {
+            KeyCode::Esc => {
+                self.query_input = None;
+                self.query_error = None;
+            }
+            KeyCode::Enter => {
+                let query = self.query_input.as_deref().unwrap_or_default();
+                match self.model.execute_query(query).await {
+                    Ok(()) => {
+                        self.query_input = None;
+                        self.query_error = None;
+                    }
+                    Err(error) => self.query_error = Some(format!("{error:#}")),
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(input) = &mut self.query_input {
+                    input.pop();
+                }
+            }
+            KeyCode::Char(character)
+                if !key_event
+                    .modifiers
+                    .intersects(event::KeyModifiers::CONTROL | event::KeyModifiers::ALT) =>
+            {
+                if let Some(input) = &mut self.query_input {
+                    input.push(character);
+                }
+                self.query_error = None;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_query_result_input(&mut self, key_event: KeyEvent) -> Result<()> {
+        match key_event.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.model.close_query_result(),
+            KeyCode::Up | KeyCode::Char('k') => self.model.move_query_selection(false),
+            KeyCode::Down | KeyCode::Char('j') => self.model.move_query_selection(true),
+            KeyCode::Char('y') => {
+                if let Some(value) = self.model.query_copy_text() {
+                    clipboard::copy(&value)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    async fn handle_navigation_popup(&mut self, key_event: KeyEvent) -> Result<()> {
+        match key_event.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.model.close_navigation_popup(),
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.model.move_navigation_selection(false);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.model.move_navigation_selection(true);
+            }
+            KeyCode::Enter => match self.model.activate_navigation_selection().await {
+                Ok(Some(path)) => {
+                    let recent = storage::record_recent_database(&path)?;
+                    self.model.set_recent_databases(recent);
+                }
+                Ok(None) => {}
+                Err(error) => self.model.set_navigation_error(format!("{error:#}")),
+            },
+            KeyCode::Char('m')
+                if self.model.navigation_popup() == Some(NavigationPopup::Bookmarks) =>
+            {
+                let index = self.model.navigation_selection();
+                if let Some(bookmark) = self
+                    .model
+                    .bookmarks()
+                    .iter()
+                    .filter(|bookmark| {
+                        self.model.database_path() == Some(bookmark.database.as_str())
+                    })
+                    .nth(index)
+                    .cloned()
+                {
+                    let mut bookmarks = self.model.bookmarks().to_vec();
+                    bookmarks.retain(|saved| saved != &bookmark);
+                    storage::save_bookmarks(&bookmarks)?;
+                    self.model.close_navigation_popup();
+                    self.model
+                        .set_navigation_data(storage::load_recent_databases()?, bookmarks);
                 }
             }
             _ => {}
@@ -289,6 +505,17 @@ mod tests {
             _descending: bool,
         ) -> Result<Option<usize>> {
             Ok(None)
+        }
+
+        async fn query_readonly(&self, query: &str) -> Result<crate::database::QueryResult> {
+            if !query.starts_with("SELECT") {
+                anyhow::bail!("query mode accepts SELECT statements");
+            }
+            Ok(crate::database::QueryResult {
+                columns: vec!["value".into()],
+                rows: vec![vec![serde_json::json!(1)]],
+                truncated: false,
+            })
         }
     }
 
@@ -384,6 +611,50 @@ mod tests {
             .await
             .unwrap();
         assert!(!app.model.help_enabled());
+    }
+
+    #[tokio::test]
+    async fn sql_workbench_executes_query_and_keeps_errors_editable() {
+        let mut app = App::new(MockDb::new()).await.unwrap();
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(':'), event::KeyModifiers::NONE))
+            .await
+            .unwrap();
+        for character in "SELECT 1".chars() {
+            app.handle_key_event(KeyEvent::new(
+                KeyCode::Char(character),
+                event::KeyModifiers::NONE,
+            ))
+            .await
+            .unwrap();
+        }
+        app.handle_key_event(KeyEvent::new(KeyCode::Enter, event::KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert!(app.query_input.is_none());
+        assert_eq!(
+            app.model.query_result().unwrap().rows,
+            vec![vec![serde_json::json!(1)]]
+        );
+
+        app.handle_key_event(KeyEvent::new(KeyCode::Char('q'), event::KeyModifiers::NONE))
+            .await
+            .unwrap();
+        app.handle_key_event(KeyEvent::new(KeyCode::Char(':'), event::KeyModifiers::NONE))
+            .await
+            .unwrap();
+        for character in "UPDATE".chars() {
+            app.handle_key_event(KeyEvent::new(
+                KeyCode::Char(character),
+                event::KeyModifiers::NONE,
+            ))
+            .await
+            .unwrap();
+        }
+        app.handle_key_event(KeyEvent::new(KeyCode::Enter, event::KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert!(app.query_input.is_some());
+        assert!(app.query_error.is_some());
     }
 
     #[tokio::test]

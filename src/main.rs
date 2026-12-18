@@ -5,6 +5,7 @@ mod database;
 mod export;
 mod model;
 mod popup;
+mod storage;
 mod ui;
 
 use anyhow::Result;
