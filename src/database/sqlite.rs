@@ -727,7 +727,7 @@ mod tests {
         sqlx::query("CREATE TABLE sample (id INTEGER)")
             .execute(&writable.pool)
             .await?;
-        drop(writable);
+        writable.pool.close().await;
 
         let read_only = SqliteDb::connect(&path_text, false).await?;
         assert!(read_only.database_path().unwrap().ends_with(".sqlite"));
@@ -738,8 +738,8 @@ mod tests {
             .is_err());
         let reopened = read_only.reopen_database(&path_text).await?;
         assert_eq!(reopened.row_count("sample", None).await?, 0);
-        drop(reopened);
-        drop(read_only);
+        reopened.pool.close().await;
+        read_only.pool.close().await;
         std::fs::remove_file(path)?;
         Ok(())
     }
