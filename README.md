@@ -12,12 +12,35 @@ Built with [ratatui](https://github.com/ratatui-org/ratatui).
 
 ## Features
 
-- Table Navigation: Easily browse tables and data.
-- Schema View: Toggle display of table schemas.
-- Keyboard Shortcuts: Quick navigation and actions.
-- Dynamic Layout: Adapts to terminal sizes.
-- Search and Sort: Filter table rows and sort by the selected column.
-- Copy and Export: Copy cells/schema or export tables as CSV/JSON.
+- Responsive master-detail browser with contextual row inspection.
+- Search all columns or filter only the active column; sort without losing selection.
+- Follow foreign keys, inspect full cell values, and bookmark useful tables or rows.
+- Run bounded, read-only `SELECT`/`WITH` queries and inspect database integrity.
+- Reopen recent databases, copy cells or schemas, and export tables as CSV/JSON.
+- NULLs and mixed SQLite storage classes are displayed without crashing.
+
+## Keyboard shortcuts
+
+| Key | Action |
+| --- | --- |
+| `↑` / `↓`, `j` / `k` | Move through tables or rows |
+| `Enter` / `→` | Open a table; inspect the selected cell in a table |
+| `/` | Filter tables or rows across all columns |
+| `f` | Filter rows by the active column |
+| `x` | Clear the current filter |
+| `o` | Sort by the active column |
+| `g` | Follow the active cell's foreign-key reference |
+| `:` | Open the read-only SQL workbench |
+| `i` | Run integrity and foreign-key checks |
+| `m` / `b` | Save or browse table/row bookmarks |
+| `r` | Browse recent databases |
+| `y` / `p` | Copy the selected value or view/copy schema |
+| `?` | Show contextual help |
+| `q` / `Esc` | Go back or quit |
+
+Query mode accepts a single `SELECT` or `WITH` statement and shows up to 1,000
+rows. Database connections are opened read-only. Bookmarks and recent database
+paths are stored under `$XDG_DATA_HOME/sqliters` (or `~/.local/share/sqliters`).
 
 ## Usage
 

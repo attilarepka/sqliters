@@ -1,6 +1,6 @@
 use crate::{
     database::Database,
-    model::{value_to_string, Model, ViewState, ITEM_HEIGHT, MAX_TABLE_ITEMS},
+    model::{value_to_string, Model, NavigationPopup, ViewState, ITEM_HEIGHT, MAX_TABLE_ITEMS},
     popup::Popup,
 };
 use ratatui::{
@@ -19,9 +19,14 @@ use ratatui::{
 pub struct UserInterface;
 
 impl UserInterface {
-    pub fn run<D: Database>(frame: &mut Frame, model: &mut Model<D>, filter_input: Option<&str>) {
-        model.set_visible_column_count(((frame.area().width as usize) / 18).clamp(1, 8));
-
+    pub fn run<D: Database>(
+        frame: &mut Frame,
+        model: &mut Model<D>,
+        filter_input: Option<&str>,
+        filter_column_input: bool,
+        query_input: Option<&str>,
+        query_error: Option<&str>,
+    ) {
         let schema = model.is_schema_enabled();
         let info_lines = model.get_info_text(frame.area().width).lines().count();
         let desired_footer_height = u16::try_from(info_lines)
@@ -34,21 +39,182 @@ impl UserInterface {
             .max(3)
             .min(frame.area().height);
         let footer_height = desired_footer_height.min(max_footer_height);
-        let rects = Layout::vertical([Constraint::Min(5), Constraint::Length(footer_height)])
-            .split(frame.area());
+        let rects = Layout::vertical([
+            Constraint::Length(2),
+            Constraint::Min(5),
+            Constraint::Length(footer_height),
+        ])
+        .split(frame.area());
 
-        Self::render_table(frame, model, rects[0]);
+        Self::render_header(frame, model, rects[0]);
 
-        Self::render_scrollbar(frame, model, rects[0]);
+        let content_areas = if rects[1].width >= 112 {
+            Layout::horizontal([Constraint::Min(60), Constraint::Length(38)]).split(rects[1])
+        } else {
+            Layout::horizontal([Constraint::Percentage(100)]).split(rects[1])
+        };
+        model.set_visible_column_count(((content_areas[0].width as usize) / 18).clamp(1, 8));
+        Self::render_table(frame, model, content_areas[0]);
+        Self::render_scrollbar(frame, model, content_areas[0]);
+        if content_areas.len() > 1 {
+            Self::render_inspector(frame, model, content_areas[1]);
+        }
 
-        Self::render_footer(frame, model, rects[1]);
+        Self::render_footer(frame, model, rects[2]);
 
         Self::render_popup(frame, model, schema);
         if model.help_enabled() {
             Self::render_help(frame, model);
+        } else if let Some(query) = query_input {
+            Self::render_query_input(frame, query, query_error);
         } else if let Some(filter) = filter_input {
-            Self::render_filter_input(frame, filter, model.view_state());
+            Self::render_filter_input(frame, filter, model, filter_column_input);
+        } else if model.query_result().is_some() {
+            Self::render_query_result(frame, model);
+        } else if model.health_visible() {
+            Self::render_health_report(frame, model);
+        } else if model.cell_detail_enabled() {
+            Self::render_cell_detail(frame, model);
         }
+        if model.navigation_popup().is_some() {
+            Self::render_navigation_popup(frame, model);
+        }
+    }
+
+    fn render_header<D: Database>(frame: &mut Frame, model: &Model<D>, area: Rect) {
+        let title = model.selected_table_name().unwrap_or("DATABASE");
+        let context = match model.view_state() {
+            ViewState::Main => "TABLES",
+            ViewState::Table => "ROWS",
+        };
+        let position = model.state().selected().map_or_else(
+            || String::from("0 selected"),
+            |index| format!("{} selected", index + 1),
+        );
+        let bookmark_marker = if model.is_current_bookmarked() {
+            "  [SAVED]"
+        } else {
+            ""
+        };
+        let right = if let Some(message) = model.status_message() {
+            message.to_owned()
+        } else if let Some(column) = model.filter_column() {
+            format!("filter: {column}")
+        } else {
+            match model.view_state() {
+                ViewState::Main => format!("{} tables", model.visible_main_table_indices().len()),
+                ViewState::Table => format!("{} rows", model.selected_table_row_count()),
+            }
+        };
+        let database = model
+            .database_path()
+            .and_then(|path| std::path::Path::new(path).file_name())
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        let header = Layout::horizontal([Constraint::Min(1), Constraint::Length(30)]).split(area);
+        let left = Paragraph::new(Line::from(vec![
+            Span::styled(
+                " SQLITERS ",
+                Style::new()
+                    .fg(tailwind::SLATE.c950)
+                    .bg(tailwind::TEAL.c300)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  {context}  /  {title}{bookmark_marker}"),
+                Style::new()
+                    .fg(tailwind::SLATE.c100)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  ·  {database}"),
+                Style::new().fg(tailwind::SLATE.c400),
+            ),
+        ]))
+        .style(Style::new().bg(tailwind::SLATE.c900));
+        frame.render_widget(left, header[0]);
+
+        let right_text = Paragraph::new(format!("{right}  ·  {position}"))
+            .style(
+                Style::new()
+                    .fg(tailwind::SLATE.c300)
+                    .bg(tailwind::SLATE.c900),
+            )
+            .right_aligned();
+        frame.render_widget(right_text, header[1]);
+    }
+
+    fn render_inspector<D: Database>(frame: &mut Frame, model: &Model<D>, area: Rect) {
+        let title = match model.view_state() {
+            ViewState::Main => " TABLE ",
+            ViewState::Table => " ROW INSPECTOR ",
+        };
+        let mut lines = Vec::new();
+        match model.view_state() {
+            ViewState::Main => {
+                if let Some(table_name) = model.selected_table_name() {
+                    lines.push(Line::from(Span::styled(
+                        table_name.to_owned(),
+                        Style::new()
+                            .fg(tailwind::TEAL.c300)
+                            .add_modifier(Modifier::BOLD),
+                    )));
+                    lines.push(Line::from(""));
+                    lines.push(Line::from(format!(
+                        "Rows       {}",
+                        model.selected_table_row_count()
+                    )));
+                    lines.push(Line::from(format!(
+                        "Columns    {}",
+                        model.selected_table_columns().len()
+                    )));
+                    lines.push(Line::from(""));
+                    lines.push(Line::from(Span::styled(
+                        "Columns",
+                        Style::new().fg(tailwind::SLATE.c400),
+                    )));
+                    lines.extend(
+                        model
+                            .selected_table_columns()
+                            .iter()
+                            .take(14)
+                            .map(|column| Line::from(format!("  {column}"))),
+                    );
+                } else {
+                    lines.push(Line::from("No tables match the current filter."));
+                }
+            }
+            ViewState::Table => {
+                if let Some(row) = model.selected_row() {
+                    lines.extend(model.get_table_columns().iter().zip(row).flat_map(
+                        |(column, value)| {
+                            [
+                                Line::from(Span::styled(
+                                    column.clone(),
+                                    Style::new().fg(tailwind::TEAL.c300),
+                                )),
+                                Line::from(format!("  {}", value_to_string(value))),
+                            ]
+                        },
+                    ));
+                } else {
+                    lines.push(Line::from("No row selected."));
+                }
+            }
+        }
+        let inspector = Paragraph::new(Text::from(lines))
+            .style(
+                Style::new()
+                    .fg(tailwind::SLATE.c200)
+                    .bg(tailwind::SLATE.c950),
+            )
+            .wrap(Wrap { trim: true })
+            .block(
+                Block::bordered()
+                    .title(title)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::new().fg(tailwind::SLATE.c700)),
+            );
+        frame.render_widget(inspector, area);
     }
 
     fn visible_range(index: usize, total: usize) -> (usize, usize) {
@@ -286,6 +452,20 @@ impl UserInterface {
                     Self::help_row("/", "Filter tables by any column", key_style, label_style),
                     Self::help_row("x", "Clear active table filter", key_style, label_style),
                     Self::help_row("Space / s", "Show or hide schema", key_style, label_style),
+                    Self::help_row(":", "Open read-only SQL workbench", key_style, label_style),
+                    Self::help_row(
+                        "i",
+                        "Run integrity and foreign-key checks",
+                        key_style,
+                        label_style,
+                    ),
+                    Self::help_row("m", "Bookmark selected table", key_style, label_style),
+                    Self::help_row(
+                        "b / r",
+                        "Browse bookmarks or recent databases",
+                        key_style,
+                        label_style,
+                    ),
                     Self::help_row(
                         "o",
                         "Sort tables by selected column",
@@ -312,6 +492,7 @@ impl UserInterface {
                     Line::from(""),
                     Self::help_section("FILTER & SORT", section_style),
                     Self::help_row("/", "Filter rows by any column", key_style, label_style),
+                    Self::help_row("f", "Filter by the selected column", key_style, label_style),
                     Self::help_row(
                         "Enter",
                         "Apply filter; empty clears it",
@@ -320,6 +501,20 @@ impl UserInterface {
                     ),
                     Self::help_row("x", "Clear active filter", key_style, label_style),
                     Self::help_row("o", "Sort by selected column", key_style, label_style),
+                    Self::help_row(
+                        "Enter",
+                        "Inspect full selected cell value",
+                        key_style,
+                        label_style,
+                    ),
+                    Self::help_row("g", "Follow selected foreign key", key_style, label_style),
+                    Self::help_row("m", "Bookmark selected row", key_style, label_style),
+                    Self::help_row(
+                        "b / r",
+                        "Browse bookmarks or recent databases",
+                        key_style,
+                        label_style,
+                    ),
                     Line::from(""),
                     Self::help_section("ACTIONS", section_style),
                     Self::help_row("q", "Return to table list", key_style, label_style),
@@ -351,11 +546,25 @@ impl UserInterface {
         frame.render_widget(popup, popup_area);
     }
 
-    fn render_filter_input(frame: &mut Frame, filter: &str, view_state: ViewState) {
+    fn render_filter_input<D: Database>(
+        frame: &mut Frame,
+        filter: &str,
+        model: &Model<D>,
+        column_only: bool,
+    ) {
         let popup_area = Self::centered_popup_area(frame.area(), 72, 10);
-        let title = match view_state {
+        let title = match model.view_state() {
             ViewState::Main => "FILTER TABLES",
+            ViewState::Table if column_only => "FILTER COLUMN",
             ViewState::Table => "FILTER ROWS",
+        };
+        let title = if column_only {
+            model
+                .get_table_columns()
+                .get(model.active_column())
+                .map_or_else(|| title.to_owned(), |column| format!("{title}: {column}"))
+        } else {
+            title.to_owned()
         };
         let popup = Popup::default()
             .content(Text::from(filter.to_owned()))
@@ -365,10 +574,275 @@ impl UserInterface {
                     .fg(tailwind::SLATE.c200)
                     .bg(tailwind::SLATE.c950),
             )
-            .title(title.to_owned())
+            .title(title)
             .title_style(Style::new().fg(tailwind::TEAL.c300))
             .border_style(Style::new().fg(tailwind::TEAL.c500));
         frame.render_widget(popup, popup_area);
+    }
+
+    fn render_query_input(frame: &mut Frame, query: &str, error: Option<&str>) {
+        let mut lines = vec![Line::from(query.to_owned())];
+        if let Some(error) = error {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                error.to_owned(),
+                Style::new().fg(tailwind::RED.c300),
+            )));
+        }
+        let popup = Popup::default()
+            .content(Text::from(lines))
+            .hint("Enter run  ·  Esc cancel  ·  read-only SELECT/WITH")
+            .style(
+                Style::new()
+                    .fg(tailwind::SLATE.c200)
+                    .bg(tailwind::SLATE.c950),
+            )
+            .title("SQL WORKBENCH".to_owned())
+            .title_style(Style::new().fg(tailwind::TEAL.c300))
+            .border_style(Style::new().fg(tailwind::TEAL.c500));
+        frame.render_widget(popup, Self::centered_popup_area(frame.area(), 100, 14));
+    }
+
+    fn render_query_result<D: Database>(frame: &mut Frame, model: &Model<D>) {
+        let Some(result) = model.query_result() else {
+            return;
+        };
+        let selected = model.query_selection();
+        let start = selected.saturating_sub(5);
+        let end = (start + 12).min(result.rows.len());
+        let mut lines = vec![Line::from(Span::styled(
+            result.columns.join(" | "),
+            Style::new()
+                .fg(tailwind::TEAL.c300)
+                .add_modifier(Modifier::BOLD),
+        ))];
+        lines.push(Line::from(
+            "─".repeat(result.columns.join(" | ").chars().count().min(104)),
+        ));
+        for (index, row) in result.rows.iter().enumerate().skip(start).take(end - start) {
+            let values = row
+                .iter()
+                .map(|value| Self::truncate_cell(&value_to_string(value), 24))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            let style = if index == selected {
+                Style::new()
+                    .fg(tailwind::SLATE.c950)
+                    .bg(tailwind::TEAL.c300)
+            } else {
+                Style::new().fg(tailwind::SLATE.c200)
+            };
+            lines.push(Line::from(Span::styled(values, style)));
+        }
+        if result.rows.is_empty() {
+            lines.push(Line::from("Query returned no rows."));
+        }
+        let hint = if result.truncated {
+            "1,000-row display limit  ·  ↑/↓ move  ·  y copy row  ·  q close"
+        } else {
+            "↑/↓ move  ·  y copy row  ·  q close"
+        };
+        let height = u16::try_from(lines.len().saturating_add(4))
+            .unwrap_or(u16::MAX)
+            .clamp(10, 24);
+        let popup = Popup::default()
+            .content(Text::from(lines))
+            .hint(hint)
+            .style(
+                Style::new()
+                    .fg(tailwind::SLATE.c200)
+                    .bg(tailwind::SLATE.c950),
+            )
+            .title(format!("QUERY RESULTS  ·  {} rows", result.rows.len()))
+            .title_style(Style::new().fg(tailwind::TEAL.c300))
+            .border_style(Style::new().fg(tailwind::TEAL.c500));
+        frame.render_widget(popup, Self::centered_popup_area(frame.area(), 112, height));
+    }
+
+    fn render_health_report<D: Database>(frame: &mut Frame, model: &Model<D>) {
+        let Some(report) = model.health_report() else {
+            return;
+        };
+        let integrity_ok = report
+            .integrity_messages
+            .iter()
+            .all(|message| message == "ok");
+        let mut lines = vec![
+            Line::from(format!(
+                "TABLES  {}    INDEXES  {}    ROWS  {}",
+                report.table_count,
+                report.index_count,
+                model
+                    .tables()
+                    .iter()
+                    .map(|table| table.total_row_count())
+                    .sum::<usize>()
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "INTEGRITY CHECK",
+                Style::new()
+                    .fg(tailwind::TEAL.c300)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(if integrity_ok {
+                "  OK"
+            } else {
+                "  Issues found"
+            }),
+        ];
+        if !integrity_ok {
+            lines.extend(
+                report
+                    .integrity_messages
+                    .iter()
+                    .map(|message| Line::from(format!("  {message}"))),
+            );
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "FOREIGN-KEY CHECK  ·  {} violation(s)",
+                report.foreign_key_violations.len()
+            ),
+            Style::new()
+                .fg(tailwind::TEAL.c300)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.extend(
+            report
+                .foreign_key_violations
+                .iter()
+                .take(20)
+                .map(|violation| {
+                    Line::from(format!(
+                        "  {}",
+                        violation
+                            .iter()
+                            .map(value_to_string)
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    ))
+                }),
+        );
+        let height = u16::try_from(lines.len().saturating_add(4))
+            .unwrap_or(u16::MAX)
+            .clamp(10, 24);
+        let popup = Popup::default()
+            .content(Text::from(lines))
+            .hint("i / Esc close")
+            .style(
+                Style::new()
+                    .fg(tailwind::SLATE.c200)
+                    .bg(tailwind::SLATE.c950),
+            )
+            .title("DATABASE HEALTH".to_owned())
+            .title_style(Style::new().fg(tailwind::TEAL.c300))
+            .border_style(Style::new().fg(tailwind::TEAL.c500));
+        frame.render_widget(popup, Self::centered_popup_area(frame.area(), 90, height));
+    }
+
+    fn render_cell_detail<D: Database>(frame: &mut Frame, model: &Model<D>) {
+        let column = model
+            .get_table_columns()
+            .get(model.active_column())
+            .map_or("Cell", String::as_str);
+        let value = model
+            .selected_cell()
+            .unwrap_or_else(|| "No value selected".into());
+        let popup = Popup::default()
+            .content(Text::from(value))
+            .hint("Enter / Esc close  ·  y copy")
+            .style(
+                Style::new()
+                    .fg(tailwind::SLATE.c200)
+                    .bg(tailwind::SLATE.c950),
+            )
+            .title(format!("CELL DETAIL  ·  {column}"))
+            .title_style(Style::new().fg(tailwind::TEAL.c300))
+            .border_style(Style::new().fg(tailwind::TEAL.c500));
+        frame.render_widget(popup, Self::centered_popup_area(frame.area(), 100, 18));
+    }
+
+    fn render_navigation_popup<D: Database>(frame: &mut Frame, model: &Model<D>) {
+        let Some(kind) = model.navigation_popup() else {
+            return;
+        };
+        let items = model.navigation_items();
+        let selected = model.navigation_selection();
+        let start = selected.saturating_sub(5);
+        let end = (start + 12).min(items.len());
+        let mut lines = items
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(end.saturating_sub(start))
+            .map(|(index, item)| {
+                let marker = if index == selected { "› " } else { "  " };
+                let style = if index == selected {
+                    Style::new()
+                        .fg(tailwind::SLATE.c950)
+                        .bg(tailwind::TEAL.c300)
+                } else {
+                    Style::new().fg(tailwind::SLATE.c200)
+                };
+                Line::from(Span::styled(
+                    format!("{marker}{}", Self::truncate_cell(item, 76)),
+                    style,
+                ))
+            })
+            .collect::<Vec<_>>();
+        if items.is_empty() {
+            lines.push(Line::from(match kind {
+                NavigationPopup::Bookmarks => "No bookmarks for this database.",
+                NavigationPopup::RecentDatabases => "No recent databases.",
+            }));
+        }
+        if let Some(error) = model.navigation_error() {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                error.to_owned(),
+                Style::new().fg(tailwind::RED.c300),
+            )));
+        }
+        let (title, hint) = match kind {
+            NavigationPopup::Bookmarks => (
+                "BOOKMARKS",
+                "↑/↓ move  ·  Enter open  ·  m remove  ·  q close",
+            ),
+            NavigationPopup::RecentDatabases => {
+                ("RECENT DATABASES", "↑/↓ move  ·  Enter open  ·  q close")
+            }
+        };
+        let height = u16::try_from(lines.len().saturating_add(4))
+            .unwrap_or(u16::MAX)
+            .clamp(8, 24);
+        let popup = Popup::default()
+            .content(Text::from(lines))
+            .hint(hint)
+            .style(
+                Style::new()
+                    .fg(tailwind::SLATE.c200)
+                    .bg(tailwind::SLATE.c950),
+            )
+            .title(title.to_owned())
+            .title_style(Style::new().fg(tailwind::TEAL.c300))
+            .border_style(Style::new().fg(tailwind::TEAL.c500));
+        frame.render_widget(popup, Self::centered_popup_area(frame.area(), 96, height));
+    }
+
+    fn truncate_cell(value: &str, limit: usize) -> String {
+        if value.chars().count() <= limit {
+            value.to_owned()
+        } else {
+            format!(
+                "{}…",
+                value
+                    .chars()
+                    .take(limit.saturating_sub(1))
+                    .collect::<String>()
+            )
+        }
     }
 
     fn centered_popup_area(area: Rect, max_width: u16, max_height: u16) -> Rect {
