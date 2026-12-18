@@ -1,6 +1,6 @@
 [package]
 name = "sqliters"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Terminal UI for browsing SQLite databases"
 repository = "https://github.com/attilarepka/sqliters"
