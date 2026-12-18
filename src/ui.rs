@@ -26,6 +26,7 @@ impl UserInterface {
         filter_column_input: bool,
         query_input: Option<&str>,
         query_error: Option<&str>,
+        command_palette: Option<(&str, &[String], usize)>,
     ) {
         let schema = model.is_schema_enabled();
         let info_lines = model.get_info_text(frame.area().width).lines().count();
@@ -65,6 +66,8 @@ impl UserInterface {
         Self::render_popup(frame, model, schema);
         if model.help_enabled() {
             Self::render_help(frame, model);
+        } else if let Some((query, options, selection)) = command_palette {
+            Self::render_command_palette(frame, query, options, selection);
         } else if let Some(query) = query_input {
             Self::render_query_input(frame, query, query_error);
         } else if let Some(filter) = filter_input {
@@ -420,7 +423,7 @@ impl UserInterface {
             let popup_area = Self::centered_popup_area(frame.area(), 96, popup_height);
             let popup = Popup::default()
                 .content(Text::from(schema_text.to_owned()))
-                .hint("s / Space / p close  ·  y copy schema")
+                .hint("s / p close  ·  y copy schema")
                 .style(
                     Style::new()
                         .fg(tailwind::SLATE.c200)
@@ -449,9 +452,15 @@ impl UserInterface {
                     Self::help_section("BROWSE", section_style),
                     Self::help_row("↑/↓  j/k", "Select a table", key_style, label_style),
                     Self::help_row("→  l", "Open the selected table", key_style, label_style),
+                    Self::help_row(
+                        "Space",
+                        "Search and run any command",
+                        key_style,
+                        label_style,
+                    ),
                     Self::help_row("/", "Filter tables by any column", key_style, label_style),
                     Self::help_row("x", "Clear active table filter", key_style, label_style),
-                    Self::help_row("Space / s", "Show or hide schema", key_style, label_style),
+                    Self::help_row("s", "Show or hide schema", key_style, label_style),
                     Self::help_row(":", "Open read-only SQL workbench", key_style, label_style),
                     Self::help_row(
                         "i",
@@ -489,6 +498,12 @@ impl UserInterface {
                     Self::help_section("NAVIGATION", section_style),
                     Self::help_row("↑/↓  j/k", "Move through rows", key_style, label_style),
                     Self::help_row("←/→  h/l", "Scroll columns", key_style, label_style),
+                    Self::help_row(
+                        "Space",
+                        "Search and run any command",
+                        key_style,
+                        label_style,
+                    ),
                     Line::from(""),
                     Self::help_section("FILTER & SORT", section_style),
                     Self::help_row("/", "Filter rows by any column", key_style, label_style),
@@ -508,6 +523,7 @@ impl UserInterface {
                         label_style,
                     ),
                     Self::help_row("g", "Follow selected foreign key", key_style, label_style),
+                    Self::help_row("s", "Show or hide schema", key_style, label_style),
                     Self::help_row("m", "Bookmark selected row", key_style, label_style),
                     Self::help_row(
                         "b / r",
@@ -578,6 +594,64 @@ impl UserInterface {
             .title_style(Style::new().fg(tailwind::TEAL.c300))
             .border_style(Style::new().fg(tailwind::TEAL.c500));
         frame.render_widget(popup, popup_area);
+    }
+
+    fn render_command_palette(
+        frame: &mut Frame,
+        query: &str,
+        options: &[String],
+        selection: usize,
+    ) {
+        let key_style = Style::new()
+            .fg(tailwind::TEAL.c300)
+            .add_modifier(Modifier::BOLD);
+        let selected_style = Style::new()
+            .fg(tailwind::SLATE.c950)
+            .bg(tailwind::TEAL.c300)
+            .add_modifier(Modifier::BOLD);
+        let label_style = Style::new().fg(tailwind::SLATE.c200);
+        let mut lines = vec![
+            Line::from(vec![
+                Span::styled("> ", key_style),
+                Span::styled(query.to_owned(), label_style),
+            ]),
+            Line::from(""),
+        ];
+
+        if options.is_empty() {
+            lines.push(Line::from("  No matching commands."));
+        } else {
+            let visible_count = 10;
+            let start = selection
+                .saturating_sub(visible_count / 2)
+                .min(options.len().saturating_sub(visible_count));
+            let end = (start + visible_count).min(options.len());
+            for (index, option) in options.iter().enumerate().take(end).skip(start) {
+                let style = if index == selection {
+                    selected_style
+                } else {
+                    label_style
+                };
+                lines.push(Line::from(Span::styled(format!("  {option}"), style)));
+            }
+        }
+
+        let popup_height = (lines.len() as u16 + 4).clamp(8, 18);
+        let popup = Popup::default()
+            .content(Text::from(lines))
+            .hint("Type to search  ·  ↑/↓ select  ·  Enter run  ·  Esc close")
+            .style(
+                Style::new()
+                    .fg(tailwind::SLATE.c200)
+                    .bg(tailwind::SLATE.c950),
+            )
+            .title("COMMAND PALETTE".to_owned())
+            .title_style(Style::new().fg(tailwind::TEAL.c300))
+            .border_style(Style::new().fg(tailwind::TEAL.c500));
+        frame.render_widget(
+            popup,
+            Self::centered_popup_area(frame.area(), 78, popup_height),
+        );
     }
 
     fn render_query_input(frame: &mut Frame, query: &str, error: Option<&str>) {

@@ -34,7 +34,10 @@ Sleep 500ms
 Type "r"
 Sleep 1s
 Type "q"
-Type ":"
+Space
+Sleep 1s
+Type "sql"
+Enter
 Type "SELECT title, artist, rating FROM albums WHERE rating >= 10"
 Enter
 Sleep 2s

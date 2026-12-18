@@ -1042,37 +1042,18 @@ impl<D: Database> Model<D> {
     }
 
     pub fn get_info_text(&self, width: u16) -> String {
-        let quit_keys = if self.view_state == ViewState::Main {
-            "(q/Esc) quit"
+        let mut result = if self.view_state == ViewState::Main {
+            String::from("(q) quit | (↑/↓ j/k) move | (Enter/→) open")
         } else {
-            "(Esc) quit"
+            String::from("(q) back | (↑/↓ j/k) rows | (←/→ h/l) columns")
         };
-        let mut result =
-            format!("{quit_keys} | (↑) move up | (↓) move down | (c) highlight column");
-        match self.view_state {
-            ViewState::Main => {
-                result.push_str(
-                    " | (Enter/→) open table | (Space) schema | (/) filter | (o) sort | (:) SQL | (i) health | (m) bookmark | (b) saved | (r) recent",
-                );
-                if self.has_filter() {
-                    result.push_str(" | (x) clear filter");
-                }
-            }
-            ViewState::Table => {
-                result.push_str(
-                    " | (q) back | (/) filter | (f) column filter | (o) sort | (←/→) columns | (m) bookmark row | (b) saved | (r) recent",
-                );
-                if self.has_filter() {
-                    result.push_str(" | (x) clear filter");
-                }
-                result.push_str(" | (Enter) cell detail | (g) follow FK");
-            }
+        result.push_str(" | (Space) commands | (?) help");
+        if self.has_filter() {
+            result.push_str(" | (x) clear filter");
         }
-
         if self.is_column_enabled() {
             result.push_str(" | (,) previous column | (.) next column");
         }
-        result.push_str(" | (y) copy | (p) schema | (?) help");
 
         wrap_info_text(&result, width.saturating_sub(4).max(1) as usize)
     }
@@ -1442,7 +1423,7 @@ mod tests {
         assert_eq!(model.tables()[0].name(), "test2");
         assert_eq!(model.selected_cell().as_deref(), Some("2"));
         assert_eq!(model.sort_direction(0), Some(true));
-        assert!(model.get_info_text(80).contains("(o) sort"));
+        assert!(model.get_info_text(80).contains("(Space) commands"));
     }
 
     #[tokio::test]
@@ -1637,14 +1618,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_table_footer_shows_sort_shortcut_with_or_without_filter() {
+    async fn compact_table_footer_points_to_command_palette() {
         let mut model = Model::new(MockDb::new());
         model.initialize().await.unwrap();
         model.switch_to_table_view().await.unwrap();
 
-        assert!(model.get_info_text(80).contains("(o) sort"));
+        assert!(model.get_info_text(80).contains("(Space) commands"));
         model.set_filter("match".into()).await.unwrap();
-        assert!(model.get_info_text(80).contains("(o) sort"));
+        assert!(model.get_info_text(80).contains("(x) clear filter"));
     }
 
     #[tokio::test]
@@ -1654,9 +1635,7 @@ mod tests {
         let footer = model.get_info_text(60);
 
         assert!(footer.lines().count() > 1);
-        assert!(footer.contains("(o) sort"));
-        assert!(footer.contains("(y) copy"));
-        assert!(footer.contains("(p) schema"));
+        assert!(footer.contains("(Space) commands"));
         assert!(footer.contains("(?) help"));
         assert!(footer.lines().all(|line| line.chars().count() <= 56));
     }
@@ -1774,9 +1753,7 @@ mod tests {
         let mut model = Model::new(db);
         assert!(model.initialize().await.is_ok());
         let footer = model.get_info_text(200);
-        assert!(footer.contains("(Space) schema"));
-        assert!(footer.contains("(:) SQL"));
-        assert!(footer.contains("(i) health"));
+        assert!(footer.contains("(Space) commands"));
     }
     #[tokio::test]
     async fn info_text_with_column_main_view() {
@@ -1786,7 +1763,7 @@ mod tests {
         model.toggle_column();
         let footer = model.get_info_text(250);
         assert!(footer.contains("(,) previous column"));
-        assert!(footer.contains("(:) SQL"));
+        assert!(footer.contains("(Space) commands"));
     }
 
     #[tokio::test]
@@ -1796,9 +1773,8 @@ mod tests {
         assert!(model.initialize().await.is_ok());
         model.switch_to_table_view().await.unwrap();
         let footer = model.get_info_text(200);
-        assert!(footer.contains("(f) column filter"));
-        assert!(footer.contains("(g) follow FK"));
-        assert!(footer.contains("(Enter) cell detail"));
+        assert!(footer.contains("(Space) commands"));
+        assert!(footer.contains("(q) back"));
     }
 
     #[tokio::test]
@@ -1811,6 +1787,6 @@ mod tests {
         let footer = model.get_info_text(300);
         assert!(footer.contains("(,) previous column"));
         assert!(footer.contains("(.) next column"));
-        assert!(footer.contains("(f) column filter"));
+        assert!(footer.contains("(Space) commands"));
     }
 }

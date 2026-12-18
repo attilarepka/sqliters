@@ -25,6 +25,7 @@ Built with [ratatui](https://github.com/ratatui-org/ratatui).
 | --- | --- |
 | `↑` / `↓`, `j` / `k` | Move through tables or rows |
 | `Enter` / `→` | Open a table; inspect the selected cell in a table |
+| `Space` | Open the searchable command palette |
 | `/` | Filter tables or rows across all columns |
 | `f` | Filter rows by the active column |
 | `x` | Clear the current filter |
@@ -35,8 +36,13 @@ Built with [ratatui](https://github.com/ratatui-org/ratatui).
 | `m` / `b` | Save or browse table/row bookmarks |
 | `r` | Browse recent databases |
 | `y` / `p` | Copy the selected value or view/copy schema |
+| `s` | Show or hide schema |
 | `?` | Show contextual help |
 | `q` / `Esc` | Go back or quit |
+
+The command palette lists actions for the current view. Type to filter commands,
+use `↑` / `↓` to select one, and press `Enter` to run it; existing direct
+shortcuts remain available.
 
 Query mode accepts a single `SELECT` or `WITH` statement and shows up to 1,000
 rows. Database connections are opened read-only. Bookmarks and recent database
